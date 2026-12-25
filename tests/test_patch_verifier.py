@@ -1,10 +1,14 @@
 from dataclasses import replace
 from difflib import unified_diff
 from functools import partial
+from pathlib import Path
+import subprocess
 import unittest
 from unittest.mock import Mock
 
-from examples.pagination.demo import FIXTURE, load_task, pagination_verifier
+from examples.pagination.demo import (
+    FIXTURE, load_task, pagination_verifier, run_pagination_checks,
+)
 from hybrid_inference.contracts import Feedback, ModelReply, SourceFile
 from hybrid_inference.core import CodingTaskRouter, run_task
 from hybrid_inference.verifier import GitPatchVerifier
@@ -109,3 +113,97 @@ class PatchVerifierTests(unittest.TestCase):
         ))
         strong.assert_called_once_with(self.task, Feedback(self.partial_patch, run.attempts[1].check))
         self.assertEqual(run.output, self.alternative_patch)
+
+    def test_partial_patch_repeats_from_clean_baseline_without_caching(self):
+        sources_seen = []
+
+        def recording_checks(workspace: Path):
+            sources_seen.append((workspace / "pagination.py").read_text(encoding="utf-8"))
+            return run_pagination_checks(workspace)
+
+        runner = Mock(side_effect=recording_checks)
+        verifier = GitPatchVerifier({"pagination_unit_tests": runner})
+
+        sequence = [
+            verifier(self.task, candidate)
+            for candidate in (
+                self.partial_patch, self.complete_patch, self.alternative_patch,
+                self.partial_patch, self.partial_patch,
+            )
+        ]
+        partial_checks = [sequence[0], sequence[3], sequence[4]]
+
+        self.assertTrue(all(check == partial_checks[0] for check in partial_checks))
+        self.assertEqual(
+            (partial_checks[0].kind, partial_checks[0].code),
+            ("test_failed", "test_failed:test_invalid_page,test_invalid_page_size"),
+        )
+        self.assertEqual(
+            (sequence[1].passed, sequence[1].code, sequence[2].passed, sequence[2].code),
+            (True, "passed", True, "passed"),
+        )
+        self.assertEqual(len(set(sources_seen)), 3)
+        self.assertEqual(sources_seen[0], sources_seen[3])
+        self.assertEqual(sources_seen[0], sources_seen[4])
+        self.assertNotEqual(sources_seen[0], self.original)
+        self.assertEqual(runner.call_count, 5)
+        self.assertEqual(self.task.files[0].text, self.original)
+
+    def test_empty_unterminated_and_non_regular_edits_are_candidate_errors(self):
+        runner = Mock(return_value=[])
+        verifier = GitPatchVerifier({"pagination_unit_tests": runner})
+        delete_patch = (
+            "diff --git a/pagination.py b/pagination.py\n"
+            "deleted file mode 100644\n"
+            "--- a/pagination.py\n"
+            "+++ /dev/null\n"
+            f"@@ -1,{len(self.original.splitlines())} +0,0 @@\n"
+            + "".join("-" + line for line in self.original.splitlines(keepends=True))
+        )
+        mode_patch = (
+            "diff --git a/pagination.py b/pagination.py\n"
+            "old mode 100644\n"
+            "new mode 100755\n"
+        )
+
+        for candidate, expected_code in (
+            ("", "patch_apply_failed"),
+            (self.complete_patch.rstrip("\n"), "patch_apply_failed"),
+            (delete_patch, "unsupported_patch_change"),
+            (mode_patch, "unsupported_patch_change"),
+        ):
+            with self.subTest(code=expected_code, candidate=candidate[:40]):
+                result = verifier(self.task, candidate)
+                self.assertFalse(result.passed)
+                self.assertEqual((result.kind, result.code), ("candidate_error", expected_code))
+        runner.assert_not_called()
+
+    def test_runner_exceptions_return_environment_error_and_stop(self):
+        for error in (OSError("runner unavailable"), subprocess.TimeoutExpired(["python"], 10)):
+            with self.subTest(error=type(error).__name__):
+                runner = Mock(side_effect=error)
+                verifier = GitPatchVerifier({"pagination_unit_tests": runner})
+
+                check = verifier(self.task, self.complete_patch)
+                self.assertFalse(check.passed)
+                self.assertEqual(
+                    (check.kind, check.code), ("environment_error", "verifier_execution_error"),
+                )
+                self.assertIn(type(error).__name__, check.summary)
+
+                fast = Mock(return_value=ModelReply("demo-fast", self.complete_patch))
+                strong = Mock()
+                run = run_task(
+                    self.task, router=CodingTaskRouter(),
+                    models={"fast": fast, "strong": strong}, verify=partial(verifier, self.task),
+                )
+                self.assertEqual(run.status, "verification_error")
+                self.assertIsNone(run.output)
+                self.assertEqual(len(run.attempts), 1)
+                self.assertEqual(
+                    (run.attempts[0].decision, run.attempts[0].reason),
+                    ("stop", "verification_environment_error"),
+                )
+                self.assertEqual(run.attempts[0].check.code, "verifier_execution_error")
+                runner.assert_called()
+                strong.assert_not_called()
